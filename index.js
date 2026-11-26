@@ -14,7 +14,7 @@ const client = new Client({
   ]
 });
 
-const BYPASS_ROLE_ID = @&1575638761294004276;
+const BYPASS_ROLE_ID = 1575638761294004276;
 
 client.once('ready', () => {
   console.log(`Eingeloggt als ${client.user.tag}!`);
