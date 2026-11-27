@@ -180,7 +180,12 @@ client.on('messageCreate', async (message) => {
   if (hasRole && hasInvite) {
     try {
       await message.member.roles.remove(BYPASS_ROLE_ID);
-      await message.channel.send(`Thanks <@${message.author.id}>, your Invite was posted. Your Bypass-Role was removed automatically.`);
+      const notice = await message.channel.send(`Thanks <@${message.author.id}>, your Invite was posted. Your Bypass-Role was removed automatically.`);
+
+      // Remove the confirmation after 3 minutes
+      setTimeout(() => {
+        notice.delete().catch(() => {});
+      }, 3 * 60 * 1000);
     } catch (e) {
       console.log('Error while removing bypass role:', e);
     }
