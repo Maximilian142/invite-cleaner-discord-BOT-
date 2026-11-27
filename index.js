@@ -192,7 +192,7 @@ client.once('ready', async () => {
   try {
     await client.application.commands.create({
       name: 'bypass',
-      description: 'Give the Bypass-Role to a user',
+      description: 'Give the Inivte-bypass-Role to a user',
       options: [
         {
           name: 'user',
