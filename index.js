@@ -1,5 +1,7 @@
 const { Client, GatewayIntentBits, PermissionFlagsBits } = require('discord.js');
 const express = require('express');
+const fs = require('fs');
+const path = require('path');
 
 const app = express();
 app.get('/', (req, res) => res.send('Bot is running!'));
@@ -15,6 +17,36 @@ const client = new Client({
 });
 
 const BYPASS_ROLE_ID = '1575638761294004276';
+
+// How long a user may keep the bypass role without posting an invite
+const EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+// Pending expiries: "guildId:userId" -> timestamp when the role is taken away.
+// Saved to disk so the timer survives a restart/redeploy on Render.
+const EXPIRY_FILE = path.join(__dirname, 'bypass-expiry.json');
+const expiries = new Map();
+const timers = new Map();
+
+const expiryKey = (guildId, userId) => `${guildId}:${userId}`;
+
+function saveExpiries() {
+  try {
+    fs.writeFileSync(EXPIRY_FILE, JSON.stringify(Object.fromEntries(expiries), null, 2));
+  } catch (e) {
+    console.log('Could not save bypass expiries:', e.message);
+  }
+}
+
+function loadExpiries() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(EXPIRY_FILE, 'utf8'));
+    for (const [key, expiresAt] of Object.entries(raw)) {
+      if (typeof expiresAt === 'number') expiries.set(key, expiresAt);
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.log('Could not load bypass expiries:', e.message);
+  }
+}
 
 // Checks the two things Discord needs before the bot may hand out the role:
 // 1. the bot has "Manage Roles"
@@ -90,8 +122,71 @@ async function checkTarget(botMember, targetMember) {
   return { ok: true };
 }
 
+// Takes the role away when the time is up (or as soon as the bot comes back after a restart)
+async function removeExpiredRole(guildId, userId) {
+  const key = expiryKey(guildId, userId);
+  clearTimeout(timers.get(key));
+  timers.delete(key);
+  expiries.delete(key);
+  saveExpiries();
+
+  try {
+    const guild =
+      client.guilds.cache.get(guildId) ??
+      (await client.guilds.fetch(guildId).catch(() => null));
+    if (!guild) return;
+
+    const member =
+      guild.members.cache.get(userId) ??
+      (await guild.members.fetch(userId).catch(() => null));
+    if (!member) return;
+
+    if (!member.roles.cache.has(BYPASS_ROLE_ID)) return;
+
+    await member.roles.remove(BYPASS_ROLE_ID);
+    console.log(`Bypass role expired for ${member.user.tag} in "${guild.name}".`);
+  } catch (e) {
+    console.log('Error while removing expired bypass role:', e);
+  }
+}
+
+function scheduleExpiry(guildId, userId, expiresAt) {
+  const key = expiryKey(guildId, userId);
+  expiries.set(key, expiresAt);
+  saveExpiries();
+
+  clearTimeout(timers.get(key));
+  const delay = Math.max(0, expiresAt - Date.now());
+  timers.set(
+    key,
+    setTimeout(() => removeExpiredRole(guildId, userId), delay)
+  );
+}
+
+function cancelExpiry(guildId, userId) {
+  const key = expiryKey(guildId, userId);
+  clearTimeout(timers.get(key));
+  timers.delete(key);
+  expiries.delete(key);
+  saveExpiries();
+}
+
+function rescheduleAll() {
+  for (const [key, expiresAt] of expiries) {
+    const [guildId, userId] = key.split(':');
+    scheduleExpiry(guildId, userId, expiresAt);
+  }
+  if (expiries.size) {
+    console.log(`Re-scheduled ${expiries.size} pending bypass expiry(ies).`);
+  }
+}
+
 client.once('ready', async () => {
   console.log(`Logged in as ${client.user.tag}!`);
+
+  // Restore timers for users who got the role before the last restart
+  loadExpiries();
+  rescheduleAll();
 
   // Register Slash-Command
   try {
@@ -159,7 +254,8 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     await targetMember.roles.add(setup.bypassRole);
-    await interaction.reply({ content: `<@${targetMember.id}> has been given the Bypass-Role! ✅ They can now post invites once.`, ephemeral: true });
+    scheduleExpiry(interaction.guildId, targetMember.id, Date.now() + EXPIRY_MS);
+    await interaction.reply({ content: `<@${targetMember.id}> has been given the Bypass-Role! ✅ They can now post invites once. The role is removed automatically after 24 hours if they don't.`, ephemeral: true });
   } catch (e) {
     console.log('Error while adding role:', e);
     await interaction.reply({
@@ -180,6 +276,8 @@ client.on('messageCreate', async (message) => {
   if (hasRole && hasInvite) {
     try {
       await message.member.roles.remove(BYPASS_ROLE_ID);
+      cancelExpiry(message.guild.id, message.author.id);
+
       const notice = await message.channel.send(`Thanks <@${message.author.id}>, your Invite was posted. Your Bypass-Role was removed automatically.`);
 
       // Remove the confirmation after 3 minutes
