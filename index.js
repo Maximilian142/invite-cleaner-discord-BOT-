@@ -18,6 +18,9 @@ const client = new Client({
 
 const BYPASS_ROLE_ID = '1575638761294004276';
 
+// Message commands work with this prefix as well as the /slash command
+const PREFIX = '.';
+
 // How long a user may keep the bypass role without posting an invite
 const EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
 
@@ -122,6 +125,39 @@ async function checkTarget(botMember, targetMember) {
   return { ok: true };
 }
 
+// ONLY ADMINS + MODS may hand out the role
+function canUseBypass(member) {
+  return (
+    member.permissions.has(PermissionFlagsBits.Administrator) ||
+    member.permissions.has(PermissionFlagsBits.ManageRoles)
+  );
+}
+
+// Shared by /bypass and .bypass, returns a message to send back
+async function grantBypass(guild, targetMember) {
+  if (targetMember.roles.cache.has(BYPASS_ROLE_ID)) {
+    return { ok: false, text: `<@${targetMember.id}> already has the Bypass-Role! ✅` };
+  }
+
+  const setup = await checkSetup(guild);
+  if (!setup.ok) {
+    return { ok: false, text: `⚠️ I can't hand out the role.\n\n${setup.reason}` };
+  }
+
+  const targetCheck = await checkTarget(setup.botMember, targetMember);
+  if (!targetCheck.ok) {
+    return { ok: false, text: `⚠️ I can't give <@${targetMember.id}> the role.\n\n${targetCheck.reason}` };
+  }
+
+  await targetMember.roles.add(setup.bypassRole);
+  scheduleExpiry(guild.id, targetMember.id, Date.now() + EXPIRY_MS);
+
+  return {
+    ok: true,
+    text: `<@${targetMember.id}> has been given the Bypass-Role! ✅ They can now post invites once. The role is removed automatically after 24 hours if they don't.`
+  };
+}
+
 // Takes the role away when the time is up (or as soon as the bot comes back after a restart)
 async function removeExpiredRole(guildId, userId) {
   const key = expiryKey(guildId, userId);
@@ -223,11 +259,7 @@ client.on('interactionCreate', async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
   if (interaction.commandName !== 'bypass') return;
 
-  // ONLY ADMINS + MODS
-  const isAdmin = interaction.member.permissions.has(PermissionFlagsBits.Administrator);
-  const isMod = interaction.member.permissions.has(PermissionFlagsBits.ManageRoles);
-
-  if (!isAdmin && !isMod) {
+  if (!canUseBypass(interaction.member)) {
     return interaction.reply({ content: 'You do not have permission to use this command! Only Admins and Moderators can use it. ❌', ephemeral: true });
   }
 
@@ -238,24 +270,8 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: 'That user is not a member of this server.', ephemeral: true });
     }
 
-    // Does the user already have the role?
-    if (targetMember.roles.cache.has(BYPASS_ROLE_ID)) {
-      return interaction.reply({ content: `<@${targetMember.id}> already has the Bypass-Role! ✅`, ephemeral: true });
-    }
-
-    const setup = await checkSetup(interaction.guild);
-    if (!setup.ok) {
-      return interaction.reply({ content: `⚠️ I can't hand out the role.\n\n${setup.reason}`, ephemeral: true });
-    }
-
-    const targetCheck = await checkTarget(setup.botMember, targetMember);
-    if (!targetCheck.ok) {
-      return interaction.reply({ content: `⚠️ I can't give <@${targetMember.id}> the role.\n\n${targetCheck.reason}`, ephemeral: true });
-    }
-
-    await targetMember.roles.add(setup.bypassRole);
-    scheduleExpiry(interaction.guildId, targetMember.id, Date.now() + EXPIRY_MS);
-    await interaction.reply({ content: `<@${targetMember.id}> has been given the Bypass-Role! ✅ They can now post invites once. The role is removed automatically after 24 hours if they don't.`, ephemeral: true });
+    const result = await grantBypass(interaction.guild, targetMember);
+    await interaction.reply({ content: result.text, ephemeral: true });
   } catch (e) {
     console.log('Error while adding role:', e);
     await interaction.reply({
@@ -265,9 +281,46 @@ client.on('interactionCreate', async (interaction) => {
   }
 });
 
+// .bypass @user / .bypass <user id>
+async function handlePrefixCommand(message) {
+  const args = message.content.slice(PREFIX.length).trim().split(/\s+/);
+  const command = (args.shift() || '').toLowerCase();
+
+  if (command !== 'bypass') return;
+
+  if (!canUseBypass(message.member)) {
+    return message.reply('You do not have permission to use this command! Only Admins and Moderators can use it. ❌');
+  }
+
+  const raw = args[0];
+  const id = raw && (raw.match(/^<@!?(\d+)>$/) || raw.match(/^(\d{15,25})$/));
+
+  if (!id) {
+    return message.reply(`Usage: \`${PREFIX}bypass @user\``);
+  }
+
+  try {
+    const targetMember = await message.guild.members.fetch(id[1]).catch(() => null);
+
+    if (!targetMember) {
+      return message.reply('That user is not a member of this server.');
+    }
+
+    const result = await grantBypass(message.guild, targetMember);
+    await message.reply(result.text);
+  } catch (e) {
+    console.log('Error while adding role:', e);
+    await message.reply(`⚠️ Discord rejected the role change.\n\n\`${e.message}\`${e.code ? ` (code ${e.code})` : ''}`);
+  }
+}
+
 client.on('messageCreate', async (message) => {
   if (message.author.bot) return;
   if (!message.guild || !message.member) return;
+
+  if (message.content.startsWith(PREFIX)) {
+    return handlePrefixCommand(message);
+  }
 
   const hasRole = message.member.roles.cache.has(BYPASS_ROLE_ID);
   const hasInvite = message.content.includes('discord.gg/') ||
