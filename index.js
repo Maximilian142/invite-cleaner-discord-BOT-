@@ -469,8 +469,15 @@ function healthInfo() {
 }
 
 const app = express();
+
+// "/" always answers 200: UptimeRobot uses it to see that the process is alive
 app.get('/', (req, res) => res.json(healthInfo()));
-app.get('/health', (req, res) => res.json(healthInfo()));
+
+// "/health" answers 503 while Discord is not logged in, so the monitor can alert
+app.get('/health', (req, res) => {
+  const info = healthInfo();
+  res.status(info.ok ? 200 : 503).json(info);
+});
 app.listen(process.env.PORT || 3000, () => console.log('Webserver is running'));
 
 client.login(process.env.TOKEN);
