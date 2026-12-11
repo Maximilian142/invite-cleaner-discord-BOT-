@@ -22,6 +22,12 @@ const EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
 // Discord user that gets a DM when something breaks
 const ERROR_DM_USER_ID = process.env.ERROR_DM_USER_ID || '713348706375827486';
 
+// "/health" waits this long after a deploy or a reconnect before it complains,
+// so a short reconnect does not raise an alert
+const HEALTH_GRACE_MS = 2 * 60 * 1000;
+const STARTED_AT = Date.now();
+let lastReadyAt = null;
+
 // Pending expiries: "guildId:userId" -> timestamp when the role is taken away.
 // The list lives in Upstash Redis, so it survives a restart or redeploy on Render.
 const expiries = new Map();
@@ -313,6 +319,7 @@ function commandDefinitions() {
 }
 
 client.once('ready', async () => {
+  lastReadyAt = Date.now();
   console.log(`Logged in as ${client.user.tag}!`);
 
   // Restore timers for users who got the role before the last restart
@@ -458,8 +465,15 @@ process.on('uncaughtException', (error) => reportError('Uncaught exception', err
 
 // Health page for UptimeRobot and for a quick look in the browser
 function healthInfo() {
+  const ready = client.isReady();
+  if (ready) lastReadyAt = Date.now();
+
+  const since = lastReadyAt === null ? STARTED_AT : lastReadyAt;
+  const withinGrace = Date.now() - since <= HEALTH_GRACE_MS;
+
   return {
-    ok: client.isReady(),
+    ok: ready,
+    healthy: ready || withinGrace,
     user: client.user ? client.user.tag : null,
     uptimeSeconds: Math.round(process.uptime()),
     guilds: client.guilds.cache.size,
@@ -473,10 +487,11 @@ const app = express();
 // "/" always answers 200: UptimeRobot uses it to see that the process is alive
 app.get('/', (req, res) => res.json(healthInfo()));
 
-// "/health" answers 503 while Discord is not logged in, so the monitor can alert
+// "/health" answers 503 once Discord is not logged in and the grace time is over,
+// so the monitor can alert on a broken login but not on a short reconnect
 app.get('/health', (req, res) => {
   const info = healthInfo();
-  res.status(info.ok ? 200 : 503).json(info);
+  res.status(info.healthy ? 200 : 503).json(info);
 });
 app.listen(process.env.PORT || 3000, () => console.log('Webserver is running'));
 
