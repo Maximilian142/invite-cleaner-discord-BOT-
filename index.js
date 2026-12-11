@@ -1,4 +1,4 @@
-const { Client, GatewayIntentBits, PermissionFlagsBits } = require('discord.js');
+const { Client, GatewayIntentBits, Partials, PermissionFlagsBits } = require('discord.js');
 const express = require('express');
 const store = require('./store');
 
@@ -8,7 +8,10 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.MessageContent
-  ]
+  ],
+  // Old messages are not in memory. Without these the bot never hears about
+  // an edit of a message that was posted before it started.
+  partials: [Partials.Message, Partials.Channel]
 });
 
 const BYPASS_ROLE_ID = '1575638761294004276';
@@ -18,6 +21,15 @@ const PREFIX = '.';
 
 // How long a user may keep the bypass role without posting an invite
 const EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+// Every invite link Discord accepts, in any letter case:
+// discord.gg, dsc.gg, discord.me, discord.io, invite.gg,
+// discord.com/invite and discordapp.com/invite. A code after the slash is required.
+const INVITE_PATTERN = /(?<![\w.-])(?:https?:\/\/)?(?:www\.)?(?:discord\.gg|dsc\.gg|discord\.me|discord\.io|invite\.gg|discord\.com\/invite|discordapp\.com\/invite)\/\S*/i;
+
+function hasInvite(text) {
+  return typeof text === 'string' && INVITE_PATTERN.test(text);
+}
 
 // Discord user that gets a DM when something breaks
 const ERROR_DM_USER_ID = process.env.ERROR_DM_USER_ID || '713348706375827486';
@@ -429,6 +441,32 @@ async function handlePrefixCommand(message) {
   }
 }
 
+// Used for a new message and for an edited one: does this message contain an
+// invite, and does its author still hold the role? Then the role goes away.
+async function completeBypass(message) {
+  if (!hasInvite(message.content)) return;
+
+  const member =
+    message.member ??
+    (await message.guild.members.fetch(message.author.id).catch(() => null));
+  if (!member) return;
+  if (!member.roles.cache.has(BYPASS_ROLE_ID)) return;
+
+  try {
+    await member.roles.remove(BYPASS_ROLE_ID);
+    cancelExpiry(message.guild.id, message.author.id);
+
+    const notice = await message.channel.send(`Thanks <@${message.author.id}>, your Invite was posted. Your Bypass-Role was removed automatically.`);
+
+    // Remove the confirmation after 3 minutes
+    setTimeout(() => {
+      notice.delete().catch(() => {});
+    }, 3 * 60 * 1000);
+  } catch (e) {
+    await reportError(`Removing the bypass role of ${message.author.id}`, e);
+  }
+}
+
 client.on('messageCreate', async (message) => {
   if (message.author.bot) return;
   if (!message.guild || !message.member) return;
@@ -437,24 +475,23 @@ client.on('messageCreate', async (message) => {
     return handlePrefixCommand(message);
   }
 
-  const hasRole = message.member.roles.cache.has(BYPASS_ROLE_ID);
-  const hasInvite = message.content.includes('discord.gg/') ||
-                    message.content.includes('discord.com/invite/');
+  await completeBypass(message);
+});
 
-  if (hasRole && hasInvite) {
-    try {
-      await message.member.roles.remove(BYPASS_ROLE_ID);
-      cancelExpiry(message.guild.id, message.author.id);
+// An old message that is edited to add an invite counts as well
+client.on('messageUpdate', async (_oldMessage, newMessage) => {
+  try {
+    // A message the bot did not see before is a "partial" object with no text
+    const message = newMessage.partial
+      ? await newMessage.fetch().catch(() => null)
+      : newMessage;
 
-      const notice = await message.channel.send(`Thanks <@${message.author.id}>, your Invite was posted. Your Bypass-Role was removed automatically.`);
+    if (!message || !message.guild || !message.author) return;
+    if (message.author.bot) return;
 
-      // Remove the confirmation after 3 minutes
-      setTimeout(() => {
-        notice.delete().catch(() => {});
-      }, 3 * 60 * 1000);
-    } catch (e) {
-      await reportError(`Removing the bypass role of ${message.author.id}`, e);
-    }
+    await completeBypass(message);
+  } catch (e) {
+    await reportError('Checking an edited message', e);
   }
 });
 
