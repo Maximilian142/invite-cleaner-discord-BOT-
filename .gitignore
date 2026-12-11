@@ -1,0 +1,23 @@
+# Installed packages: run "npm install" instead of committing them
+node_modules/
+
+# Lockfile noise
+package-lock.json
+npm-shrinkwrap.json
+yarn.lock
+pnpm-lock.yaml
+npm-debug.log*
+yarn-error.log*
+
+# Old expiry file from before the Upstash store
+bypass-expiry.json
+bypass-expiry.json.backup
+
+# Secrets, in case a local .env file is ever made (use Render env vars)
+.env
+.env.*
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db
