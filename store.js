@@ -1,0 +1,85 @@
+// Tiny wrapper around the Upstash Redis REST API.
+// Only three commands are needed: HSET, HDEL and HGETALL.
+// Plain fetch keeps the bot free of extra npm packages.
+
+const REST_URL = process.env.UPSTASH_REDIS_REST_URL;
+const REST_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
+const HASH_KEY = process.env.BYPASS_EXPIRY_HASH || 'bypass-expiry';
+
+function enabled() {
+  return Boolean(REST_URL && REST_TOKEN);
+}
+
+async function send(command) {
+  const res = await fetch(REST_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${REST_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(command)
+  });
+
+  const body = await res.json().catch(() => null);
+
+  if (!res.ok || (body && body.error)) {
+    throw new Error(body && body.error ? body.error : `HTTP ${res.status}`);
+  }
+
+  return body ? body.result : null;
+}
+
+// A Redis outage must never stop the bot from handling a command,
+// so write errors are logged instead of thrown.
+async function set(field, expiresAt) {
+  if (!enabled()) return false;
+  try {
+    await send(['HSET', HASH_KEY, field, String(expiresAt)]);
+    return true;
+  } catch (e) {
+    console.log('Upstash: could not save expiry:', e.message);
+    return false;
+  }
+}
+
+async function remove(field) {
+  if (!enabled()) return false;
+  try {
+    await send(['HDEL', HASH_KEY, field]);
+    return true;
+  } catch (e) {
+    console.log('Upstash: could not delete expiry:', e.message);
+    return false;
+  }
+}
+
+// Returns a Map of "guildId:userId" -> expiresAt. Throws on a real failure
+// so the caller can tell "nothing stored" from "could not read".
+async function all() {
+  if (!enabled()) return new Map();
+  return toMap(await send(['HGETALL', HASH_KEY]));
+}
+
+function toMap(raw) {
+  const map = new Map();
+
+  if (!raw) return map;
+
+  // Upstash sends HGETALL as a flat [field, value, field, value] array,
+  // but an object is handled too in case the response format changes.
+  if (Array.isArray(raw)) {
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      const value = Number(raw[i + 1]);
+      if (Number.isFinite(value)) map.set(String(raw[i]), value);
+    }
+  } else if (typeof raw === 'object') {
+    for (const [field, value] of Object.entries(raw)) {
+      const expiresAt = Number(value);
+      if (Number.isFinite(expiresAt)) map.set(field, expiresAt);
+    }
+  }
+
+  return map;
+}
+
+module.exports = { enabled, set, remove, all };

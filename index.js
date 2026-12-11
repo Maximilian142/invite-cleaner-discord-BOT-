@@ -1,7 +1,6 @@
 const { Client, GatewayIntentBits, PermissionFlagsBits } = require('discord.js');
 const express = require('express');
-const fs = require('fs');
-const path = require('path');
+const store = require('./store');
 
 const app = express();
 app.get('/', (req, res) => res.send('Bot is running!'));
@@ -25,29 +24,26 @@ const PREFIX = '.';
 const EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 // Pending expiries: "guildId:userId" -> timestamp when the role is taken away.
-// Saved to disk so the timer survives a restart/redeploy on Render.
-const EXPIRY_FILE = path.join(__dirname, 'bypass-expiry.json');
+// The list lives in Upstash Redis, so it survives a restart or redeploy on Render.
 const expiries = new Map();
 const timers = new Map();
 
 const expiryKey = (guildId, userId) => `${guildId}:${userId}`;
 
-function saveExpiries() {
-  try {
-    fs.writeFileSync(EXPIRY_FILE, JSON.stringify(Object.fromEntries(expiries), null, 2));
-  } catch (e) {
-    console.log('Could not save bypass expiries:', e.message);
+async function loadExpiries() {
+  if (!store.enabled()) {
+    console.log(
+      'WARNING: UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN are not set. ' +
+      'Pending expiries stay in memory and are lost on restart.'
+    );
+    return;
   }
-}
 
-function loadExpiries() {
   try {
-    const raw = JSON.parse(fs.readFileSync(EXPIRY_FILE, 'utf8'));
-    for (const [key, expiresAt] of Object.entries(raw)) {
-      if (typeof expiresAt === 'number') expiries.set(key, expiresAt);
-    }
+    const saved = await store.all();
+    for (const [key, expiresAt] of saved) expiries.set(key, expiresAt);
   } catch (e) {
-    if (e.code !== 'ENOENT') console.log('Could not load bypass expiries:', e.message);
+    console.log('Could not load expiries from Upstash:', e.message);
   }
 }
 
@@ -164,7 +160,7 @@ async function removeExpiredRole(guildId, userId) {
   clearTimeout(timers.get(key));
   timers.delete(key);
   expiries.delete(key);
-  saveExpiries();
+  await store.remove(key);
 
   try {
     const guild =
@@ -186,10 +182,10 @@ async function removeExpiredRole(guildId, userId) {
   }
 }
 
-function scheduleExpiry(guildId, userId, expiresAt) {
+function scheduleExpiry(guildId, userId, expiresAt, persist = true) {
   const key = expiryKey(guildId, userId);
   expiries.set(key, expiresAt);
-  saveExpiries();
+  if (persist) store.set(key, expiresAt);
 
   clearTimeout(timers.get(key));
   const delay = Math.max(0, expiresAt - Date.now());
@@ -204,13 +200,13 @@ function cancelExpiry(guildId, userId) {
   clearTimeout(timers.get(key));
   timers.delete(key);
   expiries.delete(key);
-  saveExpiries();
+  store.remove(key);
 }
 
 function rescheduleAll() {
   for (const [key, expiresAt] of expiries) {
     const [guildId, userId] = key.split(':');
-    scheduleExpiry(guildId, userId, expiresAt);
+    scheduleExpiry(guildId, userId, expiresAt, false);
   }
   if (expiries.size) {
     console.log(`Re-scheduled ${expiries.size} pending bypass expiry(ies).`);
@@ -221,7 +217,7 @@ client.once('ready', async () => {
   console.log(`Logged in as ${client.user.tag}!`);
 
   // Restore timers for users who got the role before the last restart
-  loadExpiries();
+  await loadExpiries();
   rescheduleAll();
 
   // Register Slash-Command
