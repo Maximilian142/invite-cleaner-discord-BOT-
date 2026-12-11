@@ -2,10 +2,6 @@ const { Client, GatewayIntentBits, PermissionFlagsBits } = require('discord.js')
 const express = require('express');
 const store = require('./store');
 
-const app = express();
-app.get('/', (req, res) => res.send('Bot is running!'));
-app.listen(process.env.PORT || 3000, () => console.log('Webserver is running'));
-
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
@@ -17,18 +13,55 @@ const client = new Client({
 
 const BYPASS_ROLE_ID = '1575638761294004276';
 
-// Message commands work with this prefix as well as the /slash command
+// Message commands work with this prefix as well as the slash commands
 const PREFIX = '.';
 
 // How long a user may keep the bypass role without posting an invite
 const EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
 
+// Discord user that gets a DM when something breaks
+const ERROR_DM_USER_ID = process.env.ERROR_DM_USER_ID || '713348706375827486';
+
 // Pending expiries: "guildId:userId" -> timestamp when the role is taken away.
 // The list lives in Upstash Redis, so it survives a restart or redeploy on Render.
 const expiries = new Map();
 const timers = new Map();
+const dmSentAt = new Map();
 
 const expiryKey = (guildId, userId) => `${guildId}:${userId}`;
+
+store.setErrorHandler((what, error) => reportError(`Storage: ${what}`, error));
+
+// Writes to the Render log and sends a DM to ERROR_DM_USER_ID.
+// The same problem is not DM'd twice inside the cooldown, so a broken
+// store cannot fill the DM inbox.
+async function reportError(context, error, cooldownMs = 10 * 60 * 1000) {
+  const detail = error && error.message ? error.message : String(error);
+  console.log(`[Error] ${context}: ${detail}`);
+
+  if (!client.isReady()) return;
+
+  const signature = `${context} | ${detail}`.slice(0, 300);
+  const now = Date.now();
+  const last = dmSentAt.get(signature) || 0;
+  if (now - last < cooldownMs) return;
+
+  if (dmSentAt.size > 200) dmSentAt.clear();
+  dmSentAt.set(signature, now);
+
+  try {
+    const user =
+      client.users.cache.get(ERROR_DM_USER_ID) ??
+      (await client.users.fetch(ERROR_DM_USER_ID));
+
+    await user.send({
+      content: `⚠️ **Bot error**\n**Where:** ${context}\n\`\`\`\n${detail.slice(0, 1200)}\n\`\`\``,
+      allowedMentions: { parse: [] }
+    });
+  } catch (e) {
+    console.log('Could not send the error DM:', e.message);
+  }
+}
 
 async function loadExpiries() {
   if (!store.enabled()) {
@@ -43,7 +76,7 @@ async function loadExpiries() {
     const saved = await store.all();
     for (const [key, expiresAt] of saved) expiries.set(key, expiresAt);
   } catch (e) {
-    console.log('Could not load expiries from Upstash:', e.message);
+    await reportError('Could not load expiries from Upstash', e);
   }
 }
 
@@ -121,7 +154,7 @@ async function checkTarget(botMember, targetMember) {
   return { ok: true };
 }
 
-// ONLY ADMINS + MODS may hand out the role
+// ONLY ADMINS + MODS may change the role
 function canUseBypass(member) {
   return (
     member.permissions.has(PermissionFlagsBits.Administrator) ||
@@ -154,6 +187,48 @@ async function grantBypass(guild, targetMember) {
   };
 }
 
+// Shared by /unbypass and .unbypass
+async function revokeBypass(guild, targetMember) {
+  if (!targetMember.roles.cache.has(BYPASS_ROLE_ID)) {
+    return { ok: false, text: `<@${targetMember.id}> does not have the Bypass-Role.` };
+  }
+
+  const setup = await checkSetup(guild);
+  if (!setup.ok) {
+    return { ok: false, text: `⚠️ I can't change the role.\n\n${setup.reason}` };
+  }
+
+  const targetCheck = await checkTarget(setup.botMember, targetMember);
+  if (!targetCheck.ok) {
+    return { ok: false, text: `⚠️ I can't change the roles of <@${targetMember.id}>.\n\n${targetCheck.reason}` };
+  }
+
+  await targetMember.roles.remove(setup.bypassRole);
+  cancelExpiry(guild.id, targetMember.id);
+
+  return { ok: true, text: `The Bypass-Role was removed from <@${targetMember.id}>. ✅` };
+}
+
+// Shared by /bypasslist and .bypasslist
+function listBypasses(guild) {
+  const rows = [...expiries.entries()]
+    .filter(([key]) => key.startsWith(`${guild.id}:`))
+    .map(([key, expiresAt]) => ({ userId: key.split(':')[1], expiresAt }))
+    .sort((a, b) => a.expiresAt - b.expiresAt);
+
+  if (!rows.length) {
+    return 'No pending bypass expiries. Nobody holds the role right now.';
+  }
+
+  const shown = rows.slice(0, 25).map((row) => {
+    const unix = Math.floor(row.expiresAt / 1000);
+    return `• <@${row.userId}> — <t:${unix}:R> (<t:${unix}:f>)`;
+  });
+
+  const extra = rows.length > 25 ? `\n…and ${rows.length - 25} more.` : '';
+  return `**Pending bypass expiries (${rows.length})**\n${shown.join('\n')}${extra}`;
+}
+
 // Takes the role away when the time is up (or as soon as the bot comes back after a restart)
 async function removeExpiredRole(guildId, userId) {
   const key = expiryKey(guildId, userId);
@@ -178,7 +253,7 @@ async function removeExpiredRole(guildId, userId) {
     await member.roles.remove(BYPASS_ROLE_ID);
     console.log(`Bypass role expired for ${member.user.tag} in "${guild.name}".`);
   } catch (e) {
-    console.log('Error while removing expired bypass role:', e);
+    await reportError(`Removing the expired bypass role from ${userId}`, e);
   }
 }
 
@@ -213,6 +288,30 @@ function rescheduleAll() {
   }
 }
 
+// One definition used for the per-guild registration
+function commandDefinitions() {
+  const userOption = (description) => [
+    { name: 'user', description, type: 6, required: true } // USER type
+  ];
+
+  return [
+    {
+      name: 'bypass',
+      description: 'Give the Inivte-bypass-Role to a user',
+      options: userOption('The user who should get the Bypass-Role')
+    },
+    {
+      name: 'unbypass',
+      description: 'Remove the Bypass-Role from a user',
+      options: userOption('The user who should lose the Bypass-Role')
+    },
+    {
+      name: 'bypasslist',
+      description: 'Show who holds the Bypass-Role and when it runs out'
+    }
+  ];
+}
+
 client.once('ready', async () => {
   console.log(`Logged in as ${client.user.tag}!`);
 
@@ -220,56 +319,61 @@ client.once('ready', async () => {
   await loadExpiries();
   rescheduleAll();
 
-  // Register Slash-Command
+  // Register the commands per server instead of globally:
+  // they show up at once and the same list is used every time.
   try {
-    await client.application.commands.create({
-      name: 'bypass',
-      description: 'Give the Inivte-bypass-Role to a user',
-      options: [
-        {
-          name: 'user',
-          description: 'The user who should get the Bypass-Role',
-          type: 6, // USER type
-          required: true
-        }
-      ]
-    });
-    console.log('Slash-Command /bypass registered!');
-
-    // Warn in the console at startup if the setup is broken
+    await client.application.commands.set([]); // drop the old global copies
     for (const guild of client.guilds.cache.values()) {
-      const result = await checkSetup(guild);
-      if (!result.ok) {
-        console.log(`[Setup problem in "${guild.name}"] ${result.reason.replace(/\*\*/g, '')}`);
-      } else {
-        console.log(`[Setup OK in "${guild.name}"]`);
-      }
+      await guild.commands.set(commandDefinitions());
+      console.log(`Slash commands registered in "${guild.name}".`);
     }
   } catch (e) {
-    console.log('Error while registering:', e);
+    await reportError('Registering the slash commands', e);
+  }
+
+  // Warn in the console at startup if the setup is broken
+  for (const guild of client.guilds.cache.values()) {
+    const result = await checkSetup(guild);
+    if (!result.ok) {
+      const reason = result.reason.replace(/\*\*/g, '');
+      console.log(`[Setup problem in "${guild.name}"] ${reason}`);
+      await reportError(`Setup problem in "${guild.name}"`, new Error(reason), 6 * 60 * 60 * 1000);
+    } else {
+      console.log(`[Setup OK in "${guild.name}"]`);
+    }
   }
 });
 
-// When someone uses /bypass
+// Slash commands
 client.on('interactionCreate', async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
-  if (interaction.commandName !== 'bypass') return;
+
+  const { commandName } = interaction;
+  if (!['bypass', 'unbypass', 'bypasslist'].includes(commandName)) return;
 
   if (!canUseBypass(interaction.member)) {
     return interaction.reply({ content: 'You do not have permission to use this command! Only Admins and Moderators can use it. ❌', ephemeral: true });
   }
 
   try {
+    if (commandName === 'bypasslist') {
+      return interaction.reply({ content: listBypasses(interaction.guild), ephemeral: true });
+    }
+
     const targetMember = interaction.options.getMember('user');
 
     if (!targetMember) {
       return interaction.reply({ content: 'That user is not a member of this server.', ephemeral: true });
     }
 
-    const result = await grantBypass(interaction.guild, targetMember);
+    const result =
+      commandName === 'bypass'
+        ? await grantBypass(interaction.guild, targetMember)
+        : await revokeBypass(interaction.guild, targetMember);
+
     await interaction.reply({ content: result.text, ephemeral: true });
   } catch (e) {
-    console.log('Error while adding role:', e);
+    await reportError(`/${commandName}`, e);
     await interaction.reply({
       content: `⚠️ Discord rejected the role change.\n\n\`${e.message}\`${e.code ? ` (code ${e.code})` : ''}`,
       ephemeral: true
@@ -277,36 +381,44 @@ client.on('interactionCreate', async (interaction) => {
   }
 });
 
-// .bypass @user / .bypass <user id>
+// .bypass @user / .unbypass @user / .bypasslist
 async function handlePrefixCommand(message) {
   const args = message.content.slice(PREFIX.length).trim().split(/\s+/);
   const command = (args.shift() || '').toLowerCase();
 
-  if (command !== 'bypass') return;
+  if (!['bypass', 'unbypass', 'bypasslist'].includes(command)) return;
 
   if (!canUseBypass(message.member)) {
     return message.reply('You do not have permission to use this command! Only Admins and Moderators can use it. ❌');
   }
 
-  const raw = args[0];
-  const id = raw && (raw.match(/^<@!?(\d+)>$/) || raw.match(/^(\d{15,25})$/));
-
-  if (!id) {
-    return message.reply(`Usage: \`${PREFIX}bypass @user\``);
-  }
-
   try {
+    if (command === 'bypasslist') {
+      return message.reply(listBypasses(message.guild));
+    }
+
+    const raw = args[0];
+    const id = raw && (raw.match(/^<@!?(\d+)>$/) || raw.match(/^(\d{15,25})$/));
+
+    if (!id) {
+      return message.reply(`Usage: \`${PREFIX}${command} @user\``);
+    }
+
     const targetMember = await message.guild.members.fetch(id[1]).catch(() => null);
 
     if (!targetMember) {
       return message.reply('That user is not a member of this server.');
     }
 
-    const result = await grantBypass(message.guild, targetMember);
+    const result =
+      command === 'bypass'
+        ? await grantBypass(message.guild, targetMember)
+        : await revokeBypass(message.guild, targetMember);
+
     await message.reply(result.text);
   } catch (e) {
-    console.log('Error while adding role:', e);
     await message.reply(`⚠️ Discord rejected the role change.\n\n\`${e.message}\`${e.code ? ` (code ${e.code})` : ''}`);
+    await reportError(`.${command}`, e);
   }
 }
 
@@ -334,9 +446,31 @@ client.on('messageCreate', async (message) => {
         notice.delete().catch(() => {});
       }, 3 * 60 * 1000);
     } catch (e) {
-      console.log('Error while removing bypass role:', e);
+      await reportError(`Removing the bypass role of ${message.author.id}`, e);
     }
   }
 });
+
+// Anything the bot did not plan for still reaches the owner by DM
+client.on('error', (error) => reportError('Discord client error', error));
+process.on('unhandledRejection', (reason) => reportError('Unhandled promise rejection', reason));
+process.on('uncaughtException', (error) => reportError('Uncaught exception', error));
+
+// Health page for UptimeRobot and for a quick look in the browser
+function healthInfo() {
+  return {
+    ok: client.isReady(),
+    user: client.user ? client.user.tag : null,
+    uptimeSeconds: Math.round(process.uptime()),
+    guilds: client.guilds.cache.size,
+    pendingExpiries: expiries.size,
+    expiryStore: store.enabled() ? 'upstash' : 'memory-only (not durable)'
+  };
+}
+
+const app = express();
+app.get('/', (req, res) => res.json(healthInfo()));
+app.get('/health', (req, res) => res.json(healthInfo()));
+app.listen(process.env.PORT || 3000, () => console.log('Webserver is running'));
 
 client.login(process.env.TOKEN);

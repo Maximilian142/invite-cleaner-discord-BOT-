@@ -6,6 +6,22 @@ const REST_URL = process.env.UPSTASH_REDIS_REST_URL;
 const REST_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 const HASH_KEY = process.env.BYPASS_EXPIRY_HASH || 'bypass-expiry';
 
+// Set by index.js so a storage failure can be reported to the owner,
+// not only printed to the Render log.
+let errorHandler = null;
+
+function setErrorHandler(handler) {
+  errorHandler = handler;
+}
+
+function notify(what, error) {
+  if (typeof errorHandler === 'function') {
+    errorHandler(what, error);
+  } else {
+    console.log(`Upstash: ${what}:`, error.message);
+  }
+}
+
 function enabled() {
   return Boolean(REST_URL && REST_TOKEN);
 }
@@ -30,14 +46,14 @@ async function send(command) {
 }
 
 // A Redis outage must never stop the bot from handling a command,
-// so write errors are logged instead of thrown.
+// so write errors are reported instead of thrown.
 async function set(field, expiresAt) {
   if (!enabled()) return false;
   try {
     await send(['HSET', HASH_KEY, field, String(expiresAt)]);
     return true;
   } catch (e) {
-    console.log('Upstash: could not save expiry:', e.message);
+    notify('could not save expiry', e);
     return false;
   }
 }
@@ -48,7 +64,7 @@ async function remove(field) {
     await send(['HDEL', HASH_KEY, field]);
     return true;
   } catch (e) {
-    console.log('Upstash: could not delete expiry:', e.message);
+    notify('could not delete expiry', e);
     return false;
   }
 }
@@ -82,4 +98,4 @@ function toMap(raw) {
   return map;
 }
 
-module.exports = { enabled, set, remove, all };
+module.exports = { enabled, set, remove, all, toMap, setErrorHandler };
