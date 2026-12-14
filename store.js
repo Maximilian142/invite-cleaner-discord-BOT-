@@ -4,7 +4,12 @@
 
 const REST_URL = process.env.UPSTASH_REDIS_REST_URL;
 const REST_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-const HASH_KEY = process.env.BYPASS_EXPIRY_HASH || 'bypass-expiry';
+
+// Hash of "guildId:userId" -> expiry time
+const EXPIRY_HASH = process.env.BYPASS_EXPIRY_HASH || 'bypass-expiry';
+
+// Hash of "channelId:messageId" -> time when the bot message is deleted
+const DELETE_HASH = process.env.BYPASS_DELETE_HASH || 'bypass-delete';
 
 // Set by index.js so a storage failure can be reported to the owner,
 // not only printed to the Render log.
@@ -47,10 +52,10 @@ async function send(command) {
 
 // A Redis outage must never stop the bot from handling a command,
 // so write errors are reported instead of thrown.
-async function set(field, expiresAt) {
+async function set(field, value, hash = EXPIRY_HASH) {
   if (!enabled()) return false;
   try {
-    await send(['HSET', HASH_KEY, field, String(expiresAt)]);
+    await send(['HSET', hash, field, String(value)]);
     return true;
   } catch (e) {
     notify('could not save expiry', e);
@@ -58,10 +63,10 @@ async function set(field, expiresAt) {
   }
 }
 
-async function remove(field) {
+async function remove(field, hash = EXPIRY_HASH) {
   if (!enabled()) return false;
   try {
-    await send(['HDEL', HASH_KEY, field]);
+    await send(['HDEL', hash, field]);
     return true;
   } catch (e) {
     notify('could not delete expiry', e);
@@ -69,11 +74,11 @@ async function remove(field) {
   }
 }
 
-// Returns a Map of "guildId:userId" -> expiresAt. Throws on a real failure
+// Returns a Map of field -> number. Throws on a real failure
 // so the caller can tell "nothing stored" from "could not read".
-async function all() {
+async function all(hash = EXPIRY_HASH) {
   if (!enabled()) return new Map();
-  return toMap(await send(['HGETALL', HASH_KEY]));
+  return toMap(await send(['HGETALL', hash]));
 }
 
 function toMap(raw) {
@@ -98,4 +103,13 @@ function toMap(raw) {
   return map;
 }
 
-module.exports = { enabled, set, remove, all, toMap, setErrorHandler };
+module.exports = {
+  enabled,
+  set,
+  remove,
+  all,
+  toMap,
+  setErrorHandler,
+  expiryHash: EXPIRY_HASH,
+  deleteHash: DELETE_HASH
+};

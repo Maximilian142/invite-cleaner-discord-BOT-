@@ -28,6 +28,9 @@ const EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
 // A successful command answer is public, then removed after this time
 const SUCCESS_DELETE_MS = 10 * 60 * 1000; // 10 minutes
 
+// The "Thanks, your Invite was posted" notice is removed after this time
+const NOTICE_DELETE_MS = 3 * 60 * 1000; // 3 minutes
+
 // Every invite link Discord accepts, in any letter case:
 // discord.gg, dsc.gg, discord.me, discord.io, invite.gg,
 // discord.com/invite and discordapp.com/invite. A code after the slash is required.
@@ -52,11 +55,22 @@ const expiries = new Map();
 const timers = new Map();
 const dmSentAt = new Map();
 
+// Messages the bot must delete later (success answers, the thanks notice):
+// "channelId:messageId" -> timestamp. Also in Upstash, so a restart does not
+// leave those messages in the channel forever.
+const pendingDeletes = new Map();
+const deleteTimers = new Map();
+
+// Users whose invite is being handled right now. Two invites at the same time
+// must not send two "Thanks" notices.
+const completing = new Set();
+
 // Users whose role the bot is adding right now. The role change event of the
 // bot itself must not look like a role added by hand.
 const expectedAdds = new Set();
 
 const expiryKey = (guildId, userId) => `${guildId}:${userId}`;
+const deleteKey = (channelId, messageId) => `${channelId}:${messageId}`;
 
 store.setErrorHandler((what, error) => reportError(`Storage: ${what}`, error));
 
@@ -105,6 +119,17 @@ async function loadExpiries() {
     for (const [key, expiresAt] of saved) expiries.set(key, expiresAt);
   } catch (e) {
     await reportError('Could not load expiries from Upstash', e);
+  }
+}
+
+async function loadPendingDeletes() {
+  if (!store.enabled()) return;
+
+  try {
+    const saved = await store.all(store.deleteHash);
+    for (const [key, deleteAt] of saved) pendingDeletes.set(key, deleteAt);
+  } catch (e) {
+    await reportError('Could not load message deletions from Upstash', e);
   }
 }
 
@@ -338,6 +363,53 @@ function rescheduleAll() {
   }
 }
 
+// Deletes one of the bot's own messages when its time is up
+async function removeMessage(channelId, messageId) {
+  const key = deleteKey(channelId, messageId);
+  clearTimeout(deleteTimers.get(key));
+  deleteTimers.delete(key);
+  pendingDeletes.delete(key);
+  store.remove(key, store.deleteHash);
+
+  try {
+    const channel =
+      client.channels.cache.get(channelId) ??
+      (await client.channels.fetch(channelId).catch(() => null));
+    if (!channel) return;
+
+    // The message may be gone already: that is fine
+    await channel.messages.delete(messageId).catch(() => {});
+  } catch (e) {
+    await reportError(`Deleting the bot message ${messageId}`, e);
+  }
+}
+
+// Plans the deletion of a message the bot sent, and keeps that plan across a restart
+function scheduleMessageDelete(channelId, messageId, delayMs, persist = true) {
+  if (!channelId || !messageId) return;
+
+  const key = deleteKey(channelId, messageId);
+  const deleteAt = Date.now() + delayMs;
+  pendingDeletes.set(key, deleteAt);
+  if (persist) store.set(key, deleteAt, store.deleteHash);
+
+  clearTimeout(deleteTimers.get(key));
+  deleteTimers.set(
+    key,
+    setTimeout(() => removeMessage(channelId, messageId), Math.max(0, delayMs))
+  );
+}
+
+function rescheduleDeletes() {
+  for (const [key, deleteAt] of pendingDeletes) {
+    const [channelId, messageId] = key.split(':');
+    scheduleMessageDelete(channelId, messageId, deleteAt - Date.now(), false);
+  }
+  if (pendingDeletes.size) {
+    console.log(`Re-scheduled ${pendingDeletes.size} message deletion(s).`);
+  }
+}
+
 // Who added the role by hand? The audit log records it.
 async function findRoleAdder(guild, userId) {
   try {
@@ -414,7 +486,7 @@ function commandDefinitions() {
   return [
     {
       name: 'bypass',
-      description: 'Give the Inivte-bypass-Role to a user',
+      description: 'Give the Invite-bypass-Role to a user',
       options: userOption('The user who should get the Bypass-Role')
     },
     {
@@ -433,9 +505,12 @@ client.once('ready', async () => {
   lastReadyAt = Date.now();
   console.log(`Logged in as ${client.user.tag}!`);
 
-  // Restore timers for users who got the role before the last restart
+  // Restore timers for users who got the role before the last restart,
+  // and for the bot messages that are due to be deleted
   await loadExpiries();
   rescheduleAll();
+  await loadPendingDeletes();
+  rescheduleDeletes();
 
   // Members who got the role without the command still get the 24 hour expiry
   for (const guild of client.guilds.cache.values()) {
@@ -545,8 +620,8 @@ client.on('interactionCreate', async (interaction) => {
     if (!result.ok) return slashFailure(interaction, result.text);
 
     // Success: public, then removed after 10 minutes
-    await interaction.reply({ content: result.text });
-    setTimeout(() => interaction.deleteReply().catch(() => {}), SUCCESS_DELETE_MS);
+    const reply = await interaction.reply({ content: result.text, fetchReply: true });
+    scheduleMessageDelete(reply?.channelId, reply?.id, SUCCESS_DELETE_MS);
   } catch (e) {
     await reportError(`/${commandName}`, e);
     await slashFailure(
@@ -597,7 +672,7 @@ async function handlePrefixCommand(message) {
 
     // Success: public, then removed after 10 minutes
     const reply = await message.reply(result.text);
-    setTimeout(() => reply.delete().catch(() => {}), SUCCESS_DELETE_MS);
+    scheduleMessageDelete(reply?.channelId, reply?.id, SUCCESS_DELETE_MS);
   } catch (e) {
     await reportError(`.${command}`, e);
     await prefixFailure(
@@ -612,24 +687,29 @@ async function handlePrefixCommand(message) {
 async function completeBypass(message) {
   if (!hasInvite(message.content)) return;
 
-  const member =
-    message.member ??
-    (await message.guild.members.fetch(message.author.id).catch(() => null));
-  if (!member) return;
-  if (!member.roles.cache.has(BYPASS_ROLE_ID)) return;
+  // Two invites posted together must not send two thanks notices
+  const key = expiryKey(message.guild.id, message.author.id);
+  if (completing.has(key)) return;
+  completing.add(key);
 
   try {
+    const member =
+      message.member ??
+      (await message.guild.members.fetch(message.author.id).catch(() => null));
+    if (!member) return;
+    if (!member.roles.cache.has(BYPASS_ROLE_ID)) return;
+
     await member.roles.remove(BYPASS_ROLE_ID);
     cancelExpiry(message.guild.id, message.author.id);
 
     const notice = await message.channel.send(`Thanks <@${message.author.id}>, your Invite was posted. Your Bypass-Role was removed automatically.`);
 
-    // Remove the confirmation after 3 minutes
-    setTimeout(() => {
-      notice.delete().catch(() => {});
-    }, 3 * 60 * 1000);
+    // Remove the confirmation after 3 minutes, also after a restart
+    scheduleMessageDelete(notice?.channelId, notice?.id, NOTICE_DELETE_MS);
   } catch (e) {
     await reportError(`Removing the bypass role of ${message.author.id}`, e);
+  } finally {
+    completing.delete(key);
   }
 }
 
