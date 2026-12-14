@@ -31,6 +31,12 @@ const SUCCESS_DELETE_MS = 10 * 60 * 1000; // 10 minutes
 // The "Thanks, your Invite was posted" notice is removed after this time
 const NOTICE_DELETE_MS = 3 * 60 * 1000; // 3 minutes
 
+// When Discord refuses to take the expired role away, the bot tries again:
+// 5 minutes later, then 10, 20, 40 minutes, up to 6 hours between tries.
+// The member stays on the list until the role is really gone.
+const ROLE_RETRY_MS = 5 * 60 * 1000;
+const ROLE_RETRY_MAX_MS = 6 * 60 * 60 * 1000;
+
 // Every invite link Discord accepts, in any letter case:
 // discord.gg, dsc.gg, discord.me, discord.io, invite.gg,
 // discord.com/invite and discordapp.com/invite. A code after the slash is required.
@@ -54,6 +60,10 @@ let lastReadyAt = null;
 const expiries = new Map();
 const timers = new Map();
 const dmSentAt = new Map();
+
+// Members whose expired role could not be removed yet:
+// "guildId:userId" -> number of failed tries
+const roleRetries = new Map();
 
 // Messages the bot must delete later (success answers, the thanks notice):
 // "channelId:messageId" -> timestamp. Also in Upstash, so a restart does not
@@ -288,7 +298,12 @@ async function revokeBypass(guild, targetMember) {
 function listBypasses(guild) {
   const rows = [...expiries.entries()]
     .filter(([key]) => key.startsWith(`${guild.id}:`))
-    .map(([key, expiresAt]) => ({ userId: key.split(':')[1], expiresAt }))
+    .map(([key, expiresAt]) => ({
+      key,
+      userId: key.split(':')[1],
+      expiresAt,
+      retrying: roleRetries.has(key)
+    }))
     .sort((a, b) => a.expiresAt - b.expiresAt);
 
   if (!rows.length) {
@@ -297,44 +312,93 @@ function listBypasses(guild) {
 
   const shown = rows.slice(0, 25).map((row) => {
     const unix = Math.floor(row.expiresAt / 1000);
-    return `• <@${row.userId}> — <t:${unix}:R> (<t:${unix}:f>)`;
+    const note = row.retrying ? ' — still has the role, removal will be tried again' : '';
+    return `• <@${row.userId}> — <t:${unix}:R> (<t:${unix}:f>)${note}`;
   });
 
   const extra = rows.length > 25 ? `\n…and ${rows.length - 25} more.` : '';
   return `**Pending bypass expiries (${rows.length})**\n${shown.join('\n')}${extra}`;
 }
 
-// Takes the role away when the time is up (or as soon as the bot comes back after a restart)
+// Discord answers 10004 (Unknown Guild) and 10007 (Unknown Member) when the
+// server or the member is gone. That is not a failure: there is no role to remove.
+function isGone(error) {
+  const code = error?.code ?? error?.rawError?.code;
+  return code === 10004 || code === 10007 || code === 10013;
+}
+
+// Forgets the member for good. Only called when the role is really gone,
+// so an entry is never lost while the member can still hold the role.
+async function forgetExpiry(guildId, userId) {
+  const key = expiryKey(guildId, userId);
+  expiries.delete(key);
+  roleRetries.delete(key);
+  await store.remove(key);
+}
+
+// Another try later. The member stays on the list until the role is gone.
+function retryExpiry(guildId, userId) {
+  const key = expiryKey(guildId, userId);
+  const attempt = (roleRetries.get(key) || 0) + 1;
+  roleRetries.set(key, attempt);
+
+  const delay = Math.min(ROLE_RETRY_MS * 2 ** (attempt - 1), ROLE_RETRY_MAX_MS);
+  const nextTry = Date.now() + delay;
+
+  // Keep the new time in memory and in Upstash, so a restart tries again too
+  expiries.set(key, nextTry);
+  store.set(key, nextTry);
+
+  clearTimeout(timers.get(key));
+  timers.set(key, setTimeout(() => removeExpiredRole(guildId, userId), delay));
+
+  console.log(
+    `Could not remove the bypass role from ${userId}. Next try in ${Math.round(delay / 60000)} minute(s).`
+  );
+}
+
+// Takes the role away when the time is up (or as soon as the bot comes back after a restart).
+// The stored entry is removed only after the role is really gone: a failed
+// removal is retried instead of being forgotten.
 async function removeExpiredRole(guildId, userId) {
   const key = expiryKey(guildId, userId);
   clearTimeout(timers.get(key));
   timers.delete(key);
-  expiries.delete(key);
-  await store.remove(key);
 
   try {
     const guild =
       client.guilds.cache.get(guildId) ??
-      (await client.guilds.fetch(guildId).catch(() => null));
-    if (!guild) return;
+      (await client.guilds.fetch(guildId));
 
     const member =
       guild.members.cache.get(userId) ??
-      (await guild.members.fetch(userId).catch(() => null));
-    if (!member) return;
+      (await guild.members.fetch(userId));
 
-    if (!member.roles.cache.has(BYPASS_ROLE_ID)) return;
+    if (!member.roles.cache.has(BYPASS_ROLE_ID)) {
+      // The role is gone already, so there is nothing left to do
+      await forgetExpiry(guildId, userId);
+      return;
+    }
 
     await member.roles.remove(BYPASS_ROLE_ID);
+    await forgetExpiry(guildId, userId);
     console.log(`Bypass role expired for ${member.user.tag} in "${guild.name}".`);
   } catch (e) {
+    if (isGone(e)) {
+      // The server or the member is gone, and the role went with them
+      await forgetExpiry(guildId, userId);
+      return;
+    }
+
     await reportError(`Removing the expired bypass role from ${userId}`, e);
+    retryExpiry(guildId, userId);
   }
 }
 
 function scheduleExpiry(guildId, userId, expiresAt, persist = true) {
   const key = expiryKey(guildId, userId);
   expiries.set(key, expiresAt);
+  roleRetries.delete(key);
   if (persist) store.set(key, expiresAt);
 
   clearTimeout(timers.get(key));
@@ -350,6 +414,7 @@ function cancelExpiry(guildId, userId) {
   clearTimeout(timers.get(key));
   timers.delete(key);
   expiries.delete(key);
+  roleRetries.delete(key);
   store.remove(key);
 }
 
