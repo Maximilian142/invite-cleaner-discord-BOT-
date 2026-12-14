@@ -22,6 +22,9 @@ const PREFIX = '.';
 // How long a user may keep the bypass role without posting an invite
 const EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
 
+// A successful command answer is public, then removed after this time
+const SUCCESS_DELETE_MS = 10 * 60 * 1000; // 10 minutes
+
 // Every invite link Discord accepts, in any letter case:
 // discord.gg, dsc.gg, discord.me, discord.io, invite.gg,
 // discord.com/invite and discordapp.com/invite. A code after the slash is required.
@@ -363,6 +366,51 @@ client.once('ready', async () => {
   }
 });
 
+// A failure answer has two parts: the first sentence says THAT it did not work,
+// the rest says WHY. Every failure text below is written in that shape.
+function splitResult(text) {
+  const i = text.indexOf('\n');
+  if (i === -1) return { head: text.trim(), detail: '' };
+  return { head: text.slice(0, i).trim(), detail: text.slice(i).trim() };
+}
+
+// Slash command failed: both parts stay private, only the executor sees them.
+async function slashFailure(interaction, text) {
+  const { head, detail } = splitResult(text);
+
+  try {
+    if (!interaction.replied && !interaction.deferred) {
+      await interaction.reply({ content: head, ephemeral: true });
+    } else {
+      await interaction.followUp({ content: head, ephemeral: true });
+    }
+    if (detail) await interaction.followUp({ content: detail, ephemeral: true });
+  } catch (e) {
+    await reportError('Sending a command answer to Discord', e);
+  }
+}
+
+// Prefix command failed: the first sentence is public, the reason goes to the
+// executor only. Discord has no private replies outside slash commands, so the
+// reason is sent by DM.
+async function prefixFailure(message, text) {
+  const { head, detail } = splitResult(text);
+
+  await message.reply(head);
+  if (!detail) return;
+
+  try {
+    await message.author.send(detail);
+  } catch (e) {
+    // The executor closed their DMs: show the reason, but only for a minute
+    const notice = await message
+      .reply(`${detail}\n_(I could not send this to you by DM.)_`)
+      .catch(() => null);
+    if (notice) setTimeout(() => notice.delete().catch(() => {}), 60 * 1000);
+    await reportError('Sending the command reason by DM', e);
+  }
+}
+
 // Slash commands
 client.on('interactionCreate', async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
@@ -371,18 +419,22 @@ client.on('interactionCreate', async (interaction) => {
   if (!['bypass', 'unbypass', 'bypasslist'].includes(commandName)) return;
 
   if (!canUseBypass(interaction.member)) {
-    return interaction.reply({ content: 'You do not have permission to use this command! Only Admins and Moderators can use it. ❌', ephemeral: true });
+    return slashFailure(
+      interaction,
+      'You do not have permission to use this command! Only Admins and Moderators can use it. ❌'
+    );
   }
 
   try {
     if (commandName === 'bypasslist') {
+      // The list is information, not a success. It stays private.
       return interaction.reply({ content: listBypasses(interaction.guild), ephemeral: true });
     }
 
     const targetMember = interaction.options.getMember('user');
 
     if (!targetMember) {
-      return interaction.reply({ content: 'That user is not a member of this server.', ephemeral: true });
+      return slashFailure(interaction, 'That user is not a member of this server.');
     }
 
     const result =
@@ -390,13 +442,17 @@ client.on('interactionCreate', async (interaction) => {
         ? await grantBypass(interaction.guild, targetMember)
         : await revokeBypass(interaction.guild, targetMember);
 
-    await interaction.reply({ content: result.text, ephemeral: true });
+    if (!result.ok) return slashFailure(interaction, result.text);
+
+    // Success: public, then removed after 10 minutes
+    await interaction.reply({ content: result.text });
+    setTimeout(() => interaction.deleteReply().catch(() => {}), SUCCESS_DELETE_MS);
   } catch (e) {
     await reportError(`/${commandName}`, e);
-    await interaction.reply({
-      content: `⚠️ Discord rejected the role change.\n\n\`${e.message}\`${e.code ? ` (code ${e.code})` : ''}`,
-      ephemeral: true
-    });
+    await slashFailure(
+      interaction,
+      `⚠️ Discord rejected the role change.\n\n\`${e.message}\`${e.code ? ` (code ${e.code})` : ''}`
+    );
   }
 });
 
@@ -408,7 +464,10 @@ async function handlePrefixCommand(message) {
   if (!['bypass', 'unbypass', 'bypasslist'].includes(command)) return;
 
   if (!canUseBypass(message.member)) {
-    return message.reply('You do not have permission to use this command! Only Admins and Moderators can use it. ❌');
+    return prefixFailure(
+      message,
+      'You do not have permission to use this command! Only Admins and Moderators can use it. ❌'
+    );
   }
 
   try {
@@ -420,13 +479,13 @@ async function handlePrefixCommand(message) {
     const id = raw && (raw.match(/^<@!?(\d+)>$/) || raw.match(/^(\d{15,25})$/));
 
     if (!id) {
-      return message.reply(`Usage: \`${PREFIX}${command} @user\``);
+      return prefixFailure(message, `Usage: \`${PREFIX}${command} @user\``);
     }
 
     const targetMember = await message.guild.members.fetch(id[1]).catch(() => null);
 
     if (!targetMember) {
-      return message.reply('That user is not a member of this server.');
+      return prefixFailure(message, 'That user is not a member of this server.');
     }
 
     const result =
@@ -434,10 +493,17 @@ async function handlePrefixCommand(message) {
         ? await grantBypass(message.guild, targetMember)
         : await revokeBypass(message.guild, targetMember);
 
-    await message.reply(result.text);
+    if (!result.ok) return prefixFailure(message, result.text);
+
+    // Success: public, then removed after 10 minutes
+    const reply = await message.reply(result.text);
+    setTimeout(() => reply.delete().catch(() => {}), SUCCESS_DELETE_MS);
   } catch (e) {
-    await message.reply(`⚠️ Discord rejected the role change.\n\n\`${e.message}\`${e.code ? ` (code ${e.code})` : ''}`);
     await reportError(`.${command}`, e);
+    await prefixFailure(
+      message,
+      `⚠️ Discord rejected the role change.\n\n\`${e.message}\`${e.code ? ` (code ${e.code})` : ''}`
+    );
   }
 }
 
