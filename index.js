@@ -502,25 +502,13 @@ async function slashFailure(interaction, text) {
   }
 }
 
-// Prefix command failed: the first sentence is public, the reason goes to the
-// executor only. Discord has no private replies outside slash commands, so the
-// reason is sent by DM.
+// Prefix command failed: Discord has no private replies outside slash commands,
+// so both parts are public. First the sentence that it did not work, then the reason.
 async function prefixFailure(message, text) {
   const { head, detail } = splitResult(text);
 
   await message.reply(head);
-  if (!detail) return;
-
-  try {
-    await message.author.send(detail);
-  } catch (e) {
-    // The executor closed their DMs: show the reason, but only for a minute
-    const notice = await message
-      .reply(`${detail}\n_(I could not send this to you by DM.)_`)
-      .catch(() => null);
-    if (notice) setTimeout(() => notice.delete().catch(() => {}), 60 * 1000);
-    await reportError('Sending the command reason by DM', e);
-  }
+  if (detail) await message.reply(detail);
 }
 
 // Slash commands
