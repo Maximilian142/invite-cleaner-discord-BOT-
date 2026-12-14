@@ -1,4 +1,4 @@
-const { Client, GatewayIntentBits, Partials, PermissionFlagsBits } = require('discord.js');
+const { Client, GatewayIntentBits, Partials, PermissionFlagsBits, AuditLogEvent } = require('discord.js');
 const express = require('express');
 const store = require('./store');
 
@@ -15,6 +15,9 @@ const client = new Client({
 });
 
 const BYPASS_ROLE_ID = '1575638761294004276';
+
+// Role that may use the commands, together with every role above it
+const MODERATOR_ROLE_ID = '1531097387605430422';
 
 // Message commands work with this prefix as well as the slash commands
 const PREFIX = '.';
@@ -48,6 +51,10 @@ let lastReadyAt = null;
 const expiries = new Map();
 const timers = new Map();
 const dmSentAt = new Map();
+
+// Users whose role the bot is adding right now. The role change event of the
+// bot itself must not look like a role added by hand.
+const expectedAdds = new Set();
 
 const expiryKey = (guildId, userId) => `${guildId}:${userId}`;
 
@@ -175,12 +182,23 @@ async function checkTarget(botMember, targetMember) {
   return { ok: true };
 }
 
-// ONLY ADMINS + MODS may change the role
+// Admins, members with Manage Roles, and every member whose highest role is
+// the Moderator role or above may change the role
 function canUseBypass(member) {
-  return (
+  if (!member) return false;
+
+  if (
     member.permissions.has(PermissionFlagsBits.Administrator) ||
     member.permissions.has(PermissionFlagsBits.ManageRoles)
-  );
+  ) {
+    return true;
+  }
+
+  const moderatorRole = member.guild?.roles?.cache?.get(MODERATOR_ROLE_ID);
+  if (!moderatorRole) return false;
+
+  const highest = member.roles?.highest;
+  return Boolean(highest) && highest.position >= moderatorRole.position;
 }
 
 // Shared by /bypass and .bypass, returns a message to send back
@@ -199,8 +217,19 @@ async function grantBypass(guild, targetMember) {
     return { ok: false, text: `⚠️ I can't give <@${targetMember.id}> the role.\n\n${targetCheck.reason}` };
   }
 
-  await targetMember.roles.add(setup.bypassRole);
+  const key = expiryKey(guild.id, targetMember.id);
+  expectedAdds.add(key);
   scheduleExpiry(guild.id, targetMember.id, Date.now() + EXPIRY_MS);
+
+  try {
+    await targetMember.roles.add(setup.bypassRole);
+  } catch (e) {
+    cancelExpiry(guild.id, targetMember.id);
+    throw e;
+  } finally {
+    // A late role event must not count as a role added by hand either
+    setTimeout(() => expectedAdds.delete(key), 60 * 1000);
+  }
 
   return {
     ok: true,
@@ -309,6 +338,73 @@ function rescheduleAll() {
   }
 }
 
+// Who added the role by hand? The audit log records it.
+async function findRoleAdder(guild, userId) {
+  try {
+    const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.MemberRoleUpdate, limit: 10 });
+    const entry = logs.entries.find(
+      (item) =>
+        item.target?.id === userId &&
+        Date.now() - item.createdTimestamp < 60 * 1000 &&
+        item.changes?.some(
+          (change) =>
+            change.key === 'roles' && (change.new ?? []).some((role) => role.id === BYPASS_ROLE_ID)
+        )
+    );
+    return entry?.executor ?? null;
+  } catch (e) {
+    // For example: the bot has no "View Audit Log" permission
+    await reportError('Reading the audit log', e, 6 * 60 * 60 * 1000);
+    return null;
+  }
+}
+
+// The role was added in the Discord menu, not with /bypass or .bypass.
+// The role is temporary in every case: the 24 hour expiry starts now and the
+// member shows up in the bypass list.
+async function adoptManualGrant(member) {
+  const key = expiryKey(member.guild.id, member.id);
+  if (expiries.has(key) || expectedAdds.has(key)) return;
+
+  scheduleExpiry(member.guild.id, member.id, Date.now() + EXPIRY_MS);
+  console.log(`Bypass role added by hand to ${member.user.tag}; it now expires too.`);
+
+  const adder = await findRoleAdder(member.guild, member.id);
+  if (!adder || adder.bot || adder.id === member.id) return;
+
+  try {
+    await adder.send({
+      content:
+        `ℹ️ You gave <@${member.id}> the Bypass-Role in **${member.guild.name}** without the command.\n\n` +
+        'The role is temporary: it is removed after they post one invite, ' +
+        'or after 24 hours if they do not.\n' +
+        'It is on the list now (`/bypasslist`).'
+    });
+  } catch (e) {
+    console.log('Could not tell the member who added the bypass role:', e.message);
+  }
+}
+
+// A member who kept the role through a restart still gets the 24 hour expiry
+async function adoptExistingHolders(guild) {
+  let adopted = 0;
+
+  for (const member of guild.members.cache.values()) {
+    if (member.user.bot) continue;
+    if (!member.roles.cache.has(BYPASS_ROLE_ID)) continue;
+
+    const key = expiryKey(guild.id, member.id);
+    if (expiries.has(key)) continue;
+
+    scheduleExpiry(guild.id, member.id, Date.now() + EXPIRY_MS);
+    adopted++;
+  }
+
+  if (adopted) {
+    console.log(`Added ${adopted} existing bypass holder(s) in "${guild.name}" to the expiry list.`);
+  }
+}
+
 // One definition used for the per-guild registration
 function commandDefinitions() {
   const userOption = (description) => [
@@ -341,6 +437,15 @@ client.once('ready', async () => {
   await loadExpiries();
   rescheduleAll();
 
+  // Members who got the role without the command still get the 24 hour expiry
+  for (const guild of client.guilds.cache.values()) {
+    try {
+      await adoptExistingHolders(guild);
+    } catch (e) {
+      await reportError(`Adding existing bypass holders of "${guild.name}" to the list`, e);
+    }
+  }
+
   // Register the commands per server instead of globally:
   // they show up at once and the same list is used every time.
   try {
@@ -355,6 +460,13 @@ client.once('ready', async () => {
 
   // Warn in the console at startup if the setup is broken
   for (const guild of client.guilds.cache.values()) {
+    if (!guild.roles.cache.get(MODERATOR_ROLE_ID)) {
+      console.log(
+        `[Setup problem in "${guild.name}"] No role with the Moderator ID ${MODERATOR_ROLE_ID}. ` +
+        'Only members with Manage Roles can use the commands.'
+      );
+    }
+
     const result = await checkSetup(guild);
     if (!result.ok) {
       const reason = result.reason.replace(/\*\*/g, '');
@@ -558,6 +670,23 @@ client.on('messageUpdate', async (_oldMessage, newMessage) => {
     await completeBypass(message);
   } catch (e) {
     await reportError('Checking an edited message', e);
+  }
+});
+
+// The role was added in the Discord menu, not with a command
+client.on('guildMemberUpdate', async (oldMember, newMember) => {
+  try {
+    const member = newMember.partial
+      ? await newMember.fetch().catch(() => null)
+      : newMember;
+
+    if (!member || member.user.bot) return;
+    if (!member.roles.cache.has(BYPASS_ROLE_ID)) return;
+    if (oldMember?.roles?.cache?.has(BYPASS_ROLE_ID)) return;
+
+    await adoptManualGrant(member);
+  } catch (e) {
+    await reportError('Checking a role change made by hand', e);
   }
 });
 
